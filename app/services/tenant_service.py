@@ -79,16 +79,17 @@ async def get_tenant_document_count(tenant_id: str) -> int:
 async def insert_document(
     doc_id: str, tenant_id: str, title: str, content: str,
     document_type: str = "general", tags: list[str] = None, metadata: dict = None,
+    status: str = "active",
 ) -> dict:
-    """Insert a document record into PostgreSQL."""
+    """Insert a document record into PostgreSQL with optional custom status."""
     pool = await get_pg_pool()
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             "INSERT INTO documents (id, tenant_id, title, content, document_type, tags, metadata, status) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, 'active') "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
             "RETURNING id, tenant_id, title, content, document_type, tags, metadata, status, created_at, updated_at",
             doc_id, tenant_id, title, content, document_type,
-            tags or [], json.dumps(metadata or {}),
+            tags or [], json.dumps(metadata or {}), status,
         )
         result = dict(row)
         if isinstance(result.get("metadata"), str):
@@ -104,6 +105,24 @@ async def get_document(tenant_id: str, doc_id: str) -> Optional[dict]:
             "SELECT id, tenant_id, title, content, document_type, tags, metadata, "
             "status, created_at, updated_at FROM documents "
             "WHERE id = $1 AND tenant_id = $2 AND status = 'active'",
+            doc_id, tenant_id,
+        )
+        if row:
+            result = dict(row)
+            if isinstance(result.get("metadata"), str):
+                result["metadata"] = json.loads(result["metadata"])
+            return result
+        return None
+
+
+async def get_document_any_status(tenant_id: str, doc_id: str) -> Optional[dict]:
+    """Get a document by ID with any status (e.g. pending_ingestion)."""
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT id, tenant_id, title, content, document_type, tags, metadata, "
+            "status, created_at, updated_at FROM documents "
+            "WHERE id = $1 AND tenant_id = $2",
             doc_id, tenant_id,
         )
         if row:
@@ -132,6 +151,20 @@ async def mark_document_indexed(doc_id: str) -> bool:
     async with pool.acquire() as conn:
         result = await conn.execute(
             "UPDATE documents SET es_indexed = true WHERE id = $1", doc_id,
+        )
+        return result == "UPDATE 1"
+
+
+async def update_document_after_ingestion(
+    doc_id: str, content: str, status: str, metadata: dict
+) -> bool:
+    """Update document content, status, and metadata after S3 ingestion."""
+    pool = await get_pg_pool()
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            "UPDATE documents SET content = $1, status = $2, metadata = $3, updated_at = NOW() "
+            "WHERE id = $4",
+            content, status, json.dumps(metadata), doc_id,
         )
         return result == "UPDATE 1"
 

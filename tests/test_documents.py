@@ -128,3 +128,57 @@ class TestDeleteDocument:
             response = client.delete("/api/v1/documents/doc_nonexistent", headers=headers)
 
         assert response.status_code == 404
+
+
+class TestUploadDocument:
+    """Tests for POST /api/v1/documents/upload."""
+
+    def test_upload_document_success(self, client, headers, tmp_path):
+        """Test successful document upload."""
+        mock_doc = {
+            "id": "doc_test123",
+            "tenant_id": "tenant_acme",
+            "title": "Uploaded Doc",
+            "content": "[Pending Ingestion & Extraction]",
+            "document_type": "contract",
+            "tags": ["uploaded"],
+            "metadata": {},
+            "status": "pending_ingestion",
+        }
+
+        # Mocking config directory for uploads to a temp directory
+        temp_upload_dir = str(tmp_path / "local_storage")
+
+        with patch("app.api.documents.tenant_service.get_tenant_document_count", new_callable=AsyncMock) as mock_count, \
+             patch("app.api.documents.tenant_service.insert_document", new_callable=AsyncMock) as mock_insert, \
+             patch("app.api.documents.ingest_local_document_to_s3_task.delay") as mock_celery, \
+             patch("app.api.documents.get_settings") as mock_settings:
+            
+            mock_count.return_value = 0
+            mock_insert.return_value = mock_doc
+            
+            # Setup custom settings mock to use temp upload dir
+            class MockSettings:
+                S3_LOCAL_STORAGE_DIR = temp_upload_dir
+            mock_settings.return_value = MockSettings()
+
+            # Create a mock file payload
+            file_data = b"This is some legal text content for a draft document upload test."
+            
+            response = client.post(
+                "/api/v1/documents/upload",
+                data={
+                    "title": "Uploaded Doc",
+                    "document_type": "contract",
+                    "tags": "uploaded, test",
+                    "metadata": '{"author": "Tushar"}'
+                },
+                files={"file": ("test_doc.txt", file_data, "text/plain")},
+                headers=headers,
+            )
+
+        assert response.status_code == 202
+        data = response.json()
+        assert data["status"] == "pending_ingestion"
+        assert "id" in data
+        assert mock_celery.called

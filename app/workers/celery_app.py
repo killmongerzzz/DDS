@@ -29,3 +29,7 @@ celery_app.conf.update(
 )
 
 celery_app.autodiscover_tasks(["app.workers"])
+
+# Explicitly import tasks to ensure registration
+from app.workers import indexing_tasks
+

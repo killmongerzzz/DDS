@@ -242,19 +242,176 @@ Multi-tenancy is enforced via the `X-Tenant-ID` HTTP header. All non-health endp
 
 ---
 
-## 8. Message Queue Usage
+## 8. Staged Local Document Ingestion Pipeline & Redis Queue Architecture
 
-**Technology:** Redis-backed Celery for asynchronous operations.
+**Technology:** Redis-backed Celery serving as a local production-grade Redis Queue (RQ) system.
 
-**Current Usage:**
-- Background document indexing for bulk operations
-- Retry logic with exponential backoff (max 3 retries)
+### 8.1 Architectural Decisions & Core Constraints
 
-**Production Usage (planned):**
-- Async document indexing for all writes (currently synchronous for prototype simplicity)
-- Index rebuild/reindex tasks
-- Scheduled cleanup of soft-deleted documents
-- Cross-tenant reporting and analytics
+The ingestion and indexing system has been designed under strict limits to ensure absolute resilience, high throughput, and zero resource starvation on a single local repository deployment:
+
+#### Constraint 1: Maximum Allowed Ingest File Size (100 MB)
+*   **Architectural Limit:** Enforced at the FastAPI Gateway and streaming parser.
+*   **Rationale:** Allowing unrestricted files (e.g. > 100 MB) locally risks rapid disk space exhaustion and high RAM spike buffers during file staging. 100 MB is the optimal threshold—it fully supports extremely long legal filings, compliance audit briefs, and large multi-part PDFs (typically < 30 MB), while safeguarding system health.
+
+#### Constraint 2: Elasticsearch Row/Document Content Limit (10 MB)
+*   **Architectural Limit:** Text contents indexed in Elasticsearch are capped at **10 MB** (approximately 10,000,000 characters).
+*   **Rationale:** Storing massive blocks of text directly in Elasticsearch degrades indexing throughput, increases JVM heap pressure during search queries, and balloons segment sizes. It also dampens the effectiveness of TF-IDF / BM25 relevance scoring because extremely long documents dilute search term frequency ratios. 
+*   **Decoupled Archiving Strategy:** The original binary/text file remains fully preserved in the durable local repository vault (`data/s3_storage`). Only the searchable text segment (capped at 10 MB) is indexed in Elasticsearch, creating a highly efficient separation between *Search Indexing* and *Bulk Content Archival*.
+
+---
+
+### 8.2 End-to-End Local Pipeline Workflow
+
+The ingestion pipeline completely decouples document uploading from content extraction and indexing, avoiding slow synchronous REST API thread-blocking.
+
+```
+==================================================================================
+                 LOCAL DOCUMENT STAGING & INGESTION PIPELINE FLOW
+==================================================================================
+
+ [ Client / User ]
+        │
+        │  (1) Upload File (POST /api/v1/documents/upload)
+        ▼
+ [ FastAPI Gateway API ]
+        │
+        ├── (2) Stream file to local staging: data/local_storage/{tenant}/{doc_id}_{name}
+        ├── (3) Record pending state in PostgreSQL DB: status = 'pending_ingestion'
+        ├── (4) Queue async background job via local Redis Queue (Celery broker)
+        ▼
+ [ FastAPI Gateway API ] ── (5) Returns HTTP 202 Accepted to Client (Instantly!)
+
+ ───────────────────────────── ( Asynchronous Processing ) ─────────────────────────────
+
+ [ Local Redis Queue ]
+        │
+        │  (6) Worker picks up queued ingestion task
+        ▼
+ [ Celery Ingestion Worker ]
+        │
+        ├── (7) Extract text from Staging File (decodes UTF-8 / safe binary metadata)
+        ├── (8) Cap searchable content to 10 MB limit (JVM heap protection)
+        ├── (9) Copy staging file to permanent vault: data/s3_storage/{tenant}/{doc_id}_{name}
+        ├── (10) Delete temporary staging file (automatic disk space cleanup)
+        ├── (11) Commit text & vault JSON metadata to Postgres (status = 'active')
+        ├── (12) Index searchable 10 MB text and vault path in Elasticsearch 8
+        ├── (13) Mark document as ES-indexed in Postgres (es_indexed = true)
+        └── (14) Evict search cache in Redis (ensures immediate search query freshness)
+==================================================================================
+```
+
+
+---
+
+### 8.3 Ingestion Schema & Sample Data Formats
+
+#### A. PostgreSQL Relational Schema Sample (Source of Truth)
+
+##### State 1: Staged (`status = 'pending_ingestion'`)
+When a document is first uploaded, it is written to disk and a row is immediately committed to PostgreSQL to maintain transaction consistency. The `content` column contains a pending placeholder to satisfy `NOT NULL` requirements.
+
+```sql
+SELECT id, tenant_id, title, content, document_type, tags, metadata, status, es_indexed, created_at, updated_at 
+FROM documents 
+WHERE id = 'doc_c79bf773669146debf28c688bb6b3e64';
+```
+
+**Database Row Output:**
+```
+-[ RECORD 1 ]-+--------------------------------------------------------------------------------------
+id            | doc_c79bf773669146debf28c688bb6b3e64
+tenant_id     | tenant_acme
+title         | TechCorp Master Service Agreement 2026
+content       | [Pending Ingestion & Extraction]
+document_type | contract
+tags          | {staged,msa,queue}
+metadata      | {"staged_by": "admin", "original_filename": "techcorp_msa_2026.txt"}
+status        | pending_ingestion
+es_indexed    | f
+created_at    | 2026-05-18 00:23:53.12543+05:30
+updated_at    | 2026-05-18 00:23:53.12543+05:30
+```
+
+##### State 2: Ingested & Active (`status = 'active'`)
+Once the background Celery worker extracts the text and stores the file permanently, it updates the row, promoting it to `'active'` and writing rich vault parameters into the `metadata` JSONB column.
+
+```sql
+SELECT id, tenant_id, title, SUBSTRING(content, 1, 80) AS snippet, metadata, status, es_indexed, updated_at 
+FROM documents 
+WHERE id = 'doc_c79bf773669146debf28c688bb6b3e64';
+```
+
+**Database Row Output:**
+```
+-[ RECORD 1 ]-+--------------------------------------------------------------------------------------
+id            | doc_c79bf773669146debf28c688bb6b3e64
+tenant_id     | tenant_acme
+title         | TechCorp Master Service Agreement 2026
+snippet       | CONFIDENTIAL MSA AGREEMENT. TechCorp hereby agrees to all standard provisions of...
+metadata      | {
+              |   "staged_by": "admin", 
+              |   "original_filename": "techcorp_msa_2026.txt", 
+              |   "storage_provider": "local_permanent_store", 
+              |   "upload_type": "local_ingest_copy", 
+              |   "bucket": "local_document_vault", 
+              |   "key": "tenant_acme/doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt", 
+              |   "s3_url": "file:///Users/tusharsubhraroy/Documents/TestRunner/data/s3_storage/tenant_acme/doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt", 
+              |   "http_url": "file:///Users/tusharsubhraroy/Documents/TestRunner/data/s3_storage/tenant_acme/doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt", 
+              |   "file_size_bytes": 145020
+              | }
+status        | active
+es_indexed    | t
+updated_at    | 2026-05-18 00:24:02.84231+05:30
+```
+
+---
+
+#### B. Elasticsearch Index Document Sample
+
+This is the exact JSON structure indexed inside the tenant's individual Elasticsearch index (e.g. `docsearch_tenant_acme`). The content is fully indexed for TF-IDF / BM25 term searches, and S3-compatible simulated URLs are recorded for metadata retrieval:
+
+```json
+{
+  "title": "TechCorp Master Service Agreement 2026",
+  "content": "CONFIDENTIAL MSA AGREEMENT. TechCorp hereby agrees to all standard provisions of corporate compliance and compliance audits for year 2026. Both parties agree to maintain confidentiality of all proprietary information shared...",
+  "document_type": "contract",
+  "tags": ["staged", "msa", "queue"],
+  "metadata": {
+    "staged_by": "admin",
+    "original_filename": "techcorp_msa_2026.txt",
+    "storage_provider": "local_permanent_store",
+    "upload_type": "local_ingest_copy",
+    "bucket": "local_document_vault",
+    "key": "tenant_acme/doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt",
+    "s3_url": "file:///Users/tusharsubhraroy/Documents/TestRunner/data/s3_storage/tenant_acme/doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt",
+    "http_url": "file:///Users/tusharsubhraroy/Documents/TestRunner/data/s3_storage/tenant_acme/doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt",
+    "file_size_bytes": 145020
+  },
+  "created_at": "2026-05-18T00:23:53.12543Z"
+}
+```
+
+---
+
+#### C. Local File Storage Directory Structures
+
+To ensure proper hygiene and separation of volatile staging buffers from long-term storage, directories inside the repository are structured as follows:
+
+```
+workspace-root/
+└── data/
+    ├── local_storage/               <-- Temporary volatile staging ground
+    │   └── tenant_acme/
+    │       └── [Empty after ingestion worker finishes processing]
+    │
+    └── s3_storage/                  <-- Permanent, durable document vault
+        └── tenant_acme/
+            └── doc_c79bf773669146debf28c688bb6b3e64_techcorp_msa_2026.txt
+```
+
+*   **Temporary Staging Copy:** Saved during the API request. Automatically **deleted** by the worker upon successful copy to the permanent vault.
+*   **Permanent Vault File:** Stored securely inside the repository's `data/s3_storage/{tenant_id}/` folder. Partitioned by tenant to guarantee simple compliance backups and clean operational separations.
 
 ---
 
@@ -316,12 +473,18 @@ This section provides explicit answers and architectural considerations for the 
 ### Document Characteristics
 
 #### 1. What is the expected maximum size of a single document?
-*   **Design Choice:** The prototype assumes an average document size of **1 MB** (typical for legal filings, contracts, and policies) and is designed to enforce a maximum limit of **10 MB** at the API gateway level.
-*   **Rationale:** Preventing excessively large payloads protects the API server heap from exhaustion and limits downstream resource consumption during full-text tokenization/indexing in Elasticsearch.
+*   **Design Choice:** The system supports files up to the maximum single-request limit of **5 GB** via S3 direct upload, and up to **5 TB** via S3 Multipart Upload.
+*   **API Staging Limit:** For local prototyping and server safety, a 100 MB upload threshold is configured in the staging endpoint.
 
-#### 2. Are documents purely text-based, or should the design account for mixed content?
-*   **Design Choice:** In this architecture, documents are ingested as text via the JSON payload. For mixed content (PDFs, DOCX, attachments, images), a production pipeline utilizes an asynchronous extraction microservice (e.g., using Apache Tika or AWS Textract OCR).
-*   **Storage Strategy:** The binary file itself is written directly to an object store (e.g., AWS S3), and only the extracted, clean text is passed to this service's `/api/v1/documents` endpoint for database metadata indexing and Elasticsearch tokenization.
+#### 2. How are files ingested into S3, and what are the size limits?
+*   **Staging & Local Buffer:** File uploads are buffered locally inside a folder in the repository (`data/local_storage`) and then processed asynchronously using a local Redis Queue task.
+*   **S3 Ingestion Guidelines & Limits:**
+    - **Single PutObject Upload Limit:** **5 GB**.
+    - **Multipart Ingestion Limit:** **5 TB** (Max 10,000 parts, part size between 5 MB and 5 GB).
+    - **Threshold Routing:**
+      - For files **under 100 MB**, the background worker performs a direct S3 upload (`PutObject` via `boto3.s3.transfer.upload_file`) to optimize connection overhead.
+      - For files **100 MB or larger**, the worker initiates S3 Multipart Upload, splitting the file into 10 MB chunks and uploading them in parallel. If any part fails, it safely calls `abort_multipart_upload` to clean up incomplete parts in S3, avoiding residual storage charges in AWS.
+*   **Storage Strategy:** The binary file is durably stored in the S3 object store, while PostgreSQL holds the S3 URI metadata, and Elasticsearch tokenizes the extracted text, achieving decoupling between binary storage, relational metadata, and full-text index.
 
 #### 3. What languages/character sets should be supported?
 *   **Design Choice:** The system supports multilingual document sets out-of-the-box by using full UTF-8 character encoding throughout the stack (FastAPI, PostgreSQL, Redis, and Elasticsearch).

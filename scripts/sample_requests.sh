@@ -63,6 +63,23 @@ curl -s -X POST "$BASE_URL/api/v1/documents" \
 echo ""
 echo ""
 
+# ---- 3b. Upload and Ingest a Document File ----
+echo "--- 3b. Upload and Ingest a Document File ---"
+echo "Creating staging contract file..."
+echo "CONFIDENTIAL MSA AGREEMENT. This is a local file staged inside the repository to test Redis Queue ingestion to S3. TechCorp hereby agrees to all standard provisions of corporate compliance and compliance audits for year 2026." > msa_staging_test.txt
+
+UPLOAD_RESPONSE=$(curl -s -X POST "$BASE_URL/api/v1/documents/upload" \
+  -H "X-Tenant-ID: $TENANT" \
+  -F "file=@msa_staging_test.txt" \
+  -F "title=Staged MSA Corporate Contract" \
+  -F "document_type=contract" \
+  -F "tags=staged, msa, queue" \
+  -F "metadata={\"department\":\"Legal Ops\",\"tier\":\"gold\"}")
+echo "$UPLOAD_RESPONSE" | python3 -m json.tool 2>/dev/null || echo "$UPLOAD_RESPONSE"
+rm msa_staging_test.txt
+echo ""
+echo ""
+
 # ---- 4. Get Document by ID ----
 if [ -n "$DOC_ID" ]; then
   echo "--- 4. Get Document by ID: $DOC_ID ---"

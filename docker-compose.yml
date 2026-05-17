@@ -54,11 +54,14 @@ services:
     restart: unless-stopped
     volumes:
       - ./app:/app/app
+      - ./data:/app/data
     command: >
       celery -A app.workers.celery_app worker
       --loglevel=info
       --concurrency=4
       --pool=prefork
+    healthcheck:
+      disable: true
 
   # ========================================
   # Elasticsearch 8 — Full-Text Search Engine
@@ -134,6 +137,8 @@ services:
       retries: 10
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
     restart: unless-stopped
+
+
 
 volumes:
   es-data:

@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     CACHE_TTL_SECONDS: int = 60
     CACHE_DOCUMENT_TTL_SECONDS: int = 300
 
+    # ---- S3 (MinIO Local) ----
+    S3_ENDPOINT_URL: str = "http://minio:9000"
+    S3_ACCESS_KEY: str = "minio_admin"
+    S3_SECRET_KEY: str = "minio_password_2024"
+    S3_BUCKET_NAME: str = "docsearch-documents"
+    S3_REGION_NAME: str = "us-east-1"
+    S3_LOCAL_STORAGE_DIR: str = "data/local_storage"
+    S3_SIMULATED_DIR: str = "data/s3_storage"
+
     # ---- Celery ----
     CELERY_BROKER_URL: str = "redis://redis:6379/1"
     CELERY_RESULT_BACKEND: str = "redis://redis:6379/2"

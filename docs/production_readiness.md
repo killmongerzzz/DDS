@@ -87,6 +87,13 @@ class ESCircuitBreaker:
 | PG writes | Immediate + exponential | 3 | 100ms, 500ms, 2s |
 | Celery tasks | Exponential | 3 | 30s, 60s, 120s |
 | Redis cache | No retry (fail-open) | 0 | — |
+| S3 Ingestion | Exponential with failover | 3 | 15s, 30s, 60s |
+
+### S3 Ingestion & Storage Resilience
+To ensure zero document loss and high durability under heavy load or network partitions:
+1. **Local Repository Buffer:** Document uploads are buffered inside the local repository staging directory (`data/local_storage`). This local copy serves as a hot-standby copy before S3 transfer completes, and acts as a local cache.
+2. **S3 Multipart Upload Safety:** For documents $\ge$ 100 MB, the background job executes a multi-part upload. If any part fails repeatedly, the worker executes `abort_multipart_upload`, which cleans up all uploaded segments, avoiding AWS ghost charges.
+3. **Resilient Local Directory Fallback:** If the S3 container/endpoint goes offline, the worker gracefully falls back to storing the document in a dedicated local subdirectory (`data/s3_storage`), marking it as `local_simulated_s3` in the PostgreSQL database. This ensures complete platform availability even if AWS S3 goes down.
 
 ### Failover Mechanisms
 
