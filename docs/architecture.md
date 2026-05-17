@@ -306,3 +306,53 @@ Multi-tenancy is enforced via the `X-Tenant-ID` HTTP header. All non-health endp
 | Cache/Broker | Redis 7 | Caching, rate limiting, task queue | 6379 |
 | Task Worker | Celery 5.4 | Async document indexing | — |
 | Orchestration | Docker Compose | Local multi-service deployment | — |
+
+---
+
+## 11. Architectural Assumptions & Clarifications (Design Q&A)
+
+This section provides explicit answers and architectural considerations for the design questions raised during planning:
+
+### Document Characteristics
+
+#### 1. What is the expected maximum size of a single document?
+*   **Design Choice:** The prototype assumes an average document size of **1 MB** (typical for legal filings, contracts, and policies) and is designed to enforce a maximum limit of **10 MB** at the API gateway level.
+*   **Rationale:** Preventing excessively large payloads protects the API server heap from exhaustion and limits downstream resource consumption during full-text tokenization/indexing in Elasticsearch.
+
+#### 2. Are documents purely text-based, or should the design account for mixed content?
+*   **Design Choice:** In this architecture, documents are ingested as text via the JSON payload. For mixed content (PDFs, DOCX, attachments, images), a production pipeline utilizes an asynchronous extraction microservice (e.g., using Apache Tika or AWS Textract OCR).
+*   **Storage Strategy:** The binary file itself is written directly to an object store (e.g., AWS S3), and only the extracted, clean text is passed to this service's `/api/v1/documents` endpoint for database metadata indexing and Elasticsearch tokenization.
+
+#### 3. What languages/character sets should be supported?
+*   **Design Choice:** The system supports multilingual document sets out-of-the-box by using full UTF-8 character encoding throughout the stack (FastAPI, PostgreSQL, Redis, and Elasticsearch).
+*   **Relevance:** In the current prototype, the indices use standard analyzers. For production, the per-tenant Elasticsearch index settings can be configured dynamically to use language-specific stemmers (e.g., `english`, `french`, `spanish`, or custom CJK analyzers) mapped to the tenant's primary operational language.
+
+---
+
+### Search & Indexing
+
+#### 4. What types of search are prioritized — keyword/full-text, semantic, or both?
+*   **Design Choice:** The service prioritizes **highly performant keyword-based and full-text search with relevance ranking** utilizing Elasticsearch's standard BM25 algorithm, supplemented with typo tolerance/fuzzy matching, highlighting, and search facets.
+*   **Forward Compatibility:** The architecture is designed to be fully forward-compatible with semantic vector search. Since Elasticsearch 8 is used, we can easily add a `dense_vector` field type to our indices, ingest document embeddings, and leverage kNN (k-Nearest Neighbors) search combined with BM25 using Reciprocal Rank Fusion (RRF) for hybrid search capabilities.
+
+#### 5. Should search results support filters or facets?
+*   **Design Choice:** Yes, faceted search and filtering are natively supported and fully implemented in the search query structure (`app/services/elasticsearch_service.py`).
+*   **Details:** The API dynamically aggregates search results by `document_type` and `tags` using Elasticsearch aggregations. Clients can filter search results dynamically using request parameters (e.g., `type` and `tags`), ensuring sub-second response times even when aggregations are calculated concurrently.
+
+#### 6. Is real-time indexing required, or is a small delay acceptable?
+*   **Design Choice:** Near-Real-Time (NRT) searchability is assumed, with an acceptable indexing delay of up to **1 second**.
+*   **Performance Trade-off:** By running Elasticsearch with a standard 1-second `refresh_interval`, we avoid making expensive synchronous commit operations on every individual document post request. For transactional metadata read-after-write consistency, the database-backed `GET /api/v1/documents/{id}` is strictly synchronous and strongly consistent.
+
+---
+
+### Multi-Tenancy & Scale
+
+#### 7. Is the 10M document count shared across all tenants, or per tenant?
+*   **Design Choice:** The system is architected to handle **10M+ documents per tenant** or **100M+ documents collectively** across thousands of tenants.
+*   **Isolation Scale:** By isolating each tenant into their own Elasticsearch index, we ensure that index sizes remain compact, shards can be balanced across the cluster, and massive tenants do not degrade performance for smaller ones.
+
+#### 8. Are there any specific compliance requirements (e.g., GDPR, data residency)?
+*   **Design Choice:** Yes. The "Silo Indexing" approach (separate index per tenant in Elasticsearch) and tenant partition strategy inside the PostgreSQL relational database directly address strict regulatory compliance:
+    *   **GDPR Right to Be Forgotten:** Complete deletion of a tenant's entire search index is a single atomic `DELETE` command on the index, ensuring no orphaned residual data remains.
+    *   **Data Residency:** Elasticsearch index routing can be bound to specific hardware nodes. This allows a tenant's index to be locked to European servers (e.g., in `eu-west-1`) or US servers (e.g., in `us-east-1`) to meet local data governance laws without requiring separate platform deployments.
+
