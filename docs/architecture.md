@@ -519,3 +519,58 @@ This section provides explicit answers and architectural considerations for the 
     *   **GDPR Right to Be Forgotten:** Complete deletion of a tenant's entire search index is a single atomic `DELETE` command on the index, ensuring no orphaned residual data remains.
     *   **Data Residency:** Elasticsearch index routing can be bound to specific hardware nodes. This allows a tenant's index to be locked to European servers (e.g., in `eu-west-1`) or US servers (e.g., in `us-east-1`) to meet local data governance laws without requiring separate platform deployments.
 
+---
+
+## 9. Scale, Storage, & Cost Estimation (10M+ Documents)
+
+To meet the requirements of handling 10+ million documents, supporting 1000+ concurrent searches per second (RPS) with 95th percentile latency < 500ms, and maintaining strict tenant isolation, we have modeled the infrastructure requirements and costs for a cloud deployment (e.g., AWS).
+
+### 9.1 Storage Calculation (10 Million Documents)
+Assuming an average document size of **1 MB** (text + metadata) and an average Elasticsearch indexed content size of **100 KB**:
+
+*   **Primary Blob Vault (S3)**: 10,000,000 docs × 1 MB = **10 TB** of raw object storage.
+*   **Elasticsearch Storage**: 10,000,000 docs × 100 KB = 1 TB of indexed data. With 1 replica for high availability, total ES storage = **2 TB**.
+*   **PostgreSQL Storage**: 10,000,000 docs × 2 KB (metadata) = **20 GB**.
+
+### 9.2 Compute Sizing (1000+ Concurrent Searches / sec)
+*   **Elasticsearch Cluster**: To achieve <500ms p95 latency at 1000 RPS, we need high memory for the OS filesystem cache and adequate CPU for Lucene scoring.
+    *   *Configuration*: 3 × Data Nodes (e.g., AWS `r6g.4xlarge` - 16 vCPU, 128GB RAM).
+*   **FastAPI Application Tier**: Async architecture allows high concurrency.
+    *   *Configuration*: 10 × API Pods (e.g., AWS `c6g.large` - 2 vCPU, 4GB RAM) running behind an Application Load Balancer.
+*   **PostgreSQL**: High connection pooling required for metadata fetches.
+    *   *Configuration*: RDS Multi-AZ `m6g.2xlarge` (8 vCPU, 32GB RAM).
+*   **Redis Cache & Queue**: `cache.m6g.large` (2 vCPU, 6GB RAM).
+
+### 9.3 Monthly Cloud Cost Optimization Strategy
+*   **Tiered S3 Storage**: Use S3 Intelligent-Tiering. Documents accessed infrequently will move to Infrequent Access (IA) or Glacier, saving up to 60% on the 10 TB vault cost.
+*   **Elasticsearch Hot-Warm Architecture**: 
+    *   Keep active/recent tenant indexes on fast NVMe SSDs (Hot tier).
+    *   Move older/archived tenant indexes to EBS st1 or S3-backed searchable snapshots (Warm/Cold tier).
+*   **Spot Instances for Celery Workers**: Ingestion background workers are stateless and idempotent. We can run 80% of the worker fleet on EC2 Spot Instances, reducing compute costs by up to 70%.
+*   **ARM Compute (AWS Graviton)**: By compiling our Python/FastAPI Docker images for ARM64 (Graviton), we achieve 20% lower cost and 15% better performance compared to x86.
+
+---
+
+## 10. Blue-Green Deployment Strategy
+
+To ensure zero downtime, safe rollbacks, and continuous delivery, we implement a **Blue-Green Deployment** pipeline.
+
+### 10.1 Execution Flow
+1. **Current State (Blue)**: The live production environment (Blue) is currently serving 100% of user traffic (e.g., `api.example.com` routes to Blue ALB).
+2. **Deploy (Green)**: The CI/CD pipeline deploys the new Docker images (API and Celery Workers) to an identical, isolated staging environment (Green).
+3. **Database Migrations**: Database schemas must be backward-compatible. Migrations are executed on the shared PostgreSQL instance before Green spins up. New columns are nullable, and breaking changes are split across multiple releases (Expand-Contract pattern).
+4. **Validation**: Automated smoke tests and integration tests run against the Green environment (using a staging tenant) to ensure health checks, indexing, and search APIs are fully functional.
+5. **Traffic Cutover**: The DNS record or Load Balancer listener rule is updated to route 100% of incoming traffic to the Green environment. This switch is instantaneous.
+6. **Observation Phase**: The Blue environment is kept alive for a defined window (e.g., 1 hour).
+7. **Rollback / Cleanup**: 
+    *   If an anomaly is detected, traffic is immediately flipped back to Blue.
+    *   If Green is stable, the Blue environment is destroyed to save cloud costs.
+
+*Diagram conceptually matching the routing flip:*
+```text
+      [ Route 53 / ALB ]
+           /      \
+    (Active)     (Standby)
+     [Blue]       [Green]
+      v1.0         v1.1
+```
