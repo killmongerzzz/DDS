@@ -3,7 +3,7 @@
 ## Distributed Document Search Service — Legal Document Platform
 
 **Author:** Tushar Subhra Roy  
-**Date:** May 2025  
+**Date:** May 2026  
 **Version:** 1.0
 
 ---

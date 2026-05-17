@@ -3,7 +3,7 @@
 ## Distributed Document Search Service
 
 **Author:** Tushar Subhra Roy  
-**Date:** May 2025
+**Date:** May 2026
 
 ---
 
@@ -184,7 +184,7 @@ docsearch_error_rate{status_code}               # Error rate by status
 
 ```json
 {
-  "timestamp": "2025-05-17T10:30:00Z",
+  "timestamp": "2026-05-17T10:30:00Z",
   "level": "INFO",
   "service": "docsearch-api",
   "trace_id": "abc123def456",
