@@ -7,43 +7,44 @@
 
 ## 1. A Distributed System I've Built — Scale & Impact
 
-<!-- TODO: Tushar — Replace this with your actual experience -->
+At Leadsquared, I architected and built a Universal SMS Connector Platform that allowed onboarding any communication provider through a configurable integration framework instead of writing custom integrations for every vendor. The platform supported one-to-one messaging, bulk campaigns, workflow automation, and marketplace-style plug-and-play integrations across multiple tenants and business use cases.
 
-In my role as a backend engineer, I designed and built a real-time event processing pipeline that handled millions of events per day across multiple geographic regions. The system used a microservices architecture with Apache Kafka as the central message bus, Redis for session caching, and PostgreSQL for persistent storage.
+One of the biggest challenges was dealing with provider-specific APIs, retries, rate limits, delivery guarantees, template inconsistencies, and webhook reliability while still exposing a unified abstraction layer to internal teams. We designed the system around async queue-driven processing, configurable provider adapters, idempotent event handling, and centralized observability pipelines.
 
-The key architectural challenge was ensuring exactly-once processing semantics across distributed consumers while maintaining sub-100ms processing latency. I implemented an idempotency layer using Redis-based deduplication with configurable time windows, which eliminated duplicate processing without sacrificing throughput.
-
-The system scaled to handle 5M+ events/day with 99.97% availability across a 6-month measurement period. The event pipeline reduced data processing latency from 15 minutes (batch processing) to under 500ms (stream processing), directly enabling real-time analytics dashboards for business stakeholders.
-
+The platform eventually processed nearly 10 crore messages at scale and enabled onboarding ~30 providers in ~30 days, significantly reducing integration effort and accelerating marketplace expansion.
 ---
 
 ## 2. A Performance Optimization — Significant Improvements
 
-<!-- TODO: Tushar — Replace this with your actual experience -->
+At Medibuddy, I worked on optimizing high-volume fulfillment and claims workflows that were heavily dependent on unreliable third-party APIs and operationally expensive manual intervention. The system suffered from cascading retries, duplicated workflows, inconsistent transaction states, and slow reconciliation processes, directly contributing to large-scale revenue leakage.
 
-I identified a critical performance bottleneck in a document management API where search queries were taking 3-5 seconds at the 95th percentile, well above the 500ms SLA target. Through systematic profiling, I discovered three root causes: (1) unoptimized Elasticsearch queries using `match_all` with post-filtering instead of `bool` queries with `filter` context, (2) N+1 query patterns in the document enrichment layer, and (3) missing connection pooling causing TCP handshake overhead on every request.
+I redesigned critical flows using asynchronous processing, idempotent transaction handling, smarter retry orchestration, reconciliation pipelines, and observability-driven debugging. We also introduced operational alerting and real-time monitoring to identify failure patterns faster instead of relying on delayed manual analysis.
 
-The optimization involved rewriting the ES query layer to use proper `filter` context for non-scoring clauses (reducing query time by 60%), implementing DataLoader-style batching for the enrichment layer (reducing PG round-trips from O(n) to O(1)), and introducing connection pooling with asyncpg (pool size 20, eliminating connection setup overhead). These changes reduced p95 search latency from 4.2 seconds to 180ms — a 23x improvement — while also reducing ES cluster CPU utilization by 40%.
-
+These optimizations stabilized the platform, reduced fulfillment turnaround time from 24 hours to 6 hours, improved fulfillment rates from 46% to 85%, and reduced revenue leakage from approximately ₹10 Cr/month to ~₹40K/month.
 ---
 
 ## 3. A Critical Production Incident — Resolution
 
-<!-- TODO: Tushar — Replace this with your actual experience -->
+One of the most intense production incidents I handled was during the stabilization of Medibuddy’s claims and fulfillment platform. Multiple unreliable third-party provider APIs were silently failing or behaving inconsistently, causing orders to get stuck in broken intermediate states and resulting in significant revenue leakage and operational overhead.
 
-At 2:00 AM on a weeknight, our monitoring alerted on a cascading failure in the document indexing pipeline. The Elasticsearch cluster had entered a "red" state due to a rogue tenant uploading 500K documents in a rapid burst, which exhausted the cluster's thread pool and caused all other tenants' search queries to time out.
+The immediate challenge was that we lacked sufficient visibility into order-level failures. To stabilize the system quickly, I introduced real-time Slack alerting pipelines, operational recovery scripts, and manual reconciliation tooling so we could continuously identify and patch broken flows in production. For several weeks, the process involved rapid debug → fix → deploy → observe cycles, sometimes with late-night production releases to stop ongoing failures.
 
-My incident response involved three phases: (1) **Immediate mitigation** — I identified the problematic tenant via ES's hot threads API and applied a temporary rate limit at the load balancer level to stop the flood. (2) **Service recovery** — I manually cleared the ES thread pool queue, triggered a cluster reroute to rebalance shards, and verified search functionality was restored within 20 minutes. (3) **Root cause fix** — Over the following week, I implemented per-tenant rate limiting using Redis sliding windows (the same pattern used in this prototype), added circuit breakers around ES operations, and introduced tenant-level indexing quotas. The incident led to a broader "noisy neighbor" protection initiative that became a standard pattern across our microservices.
+Over time, we used the operational data and failure telemetry to redesign critical workflows with better retry handling, reconciliation, async processing, and observability. The platform eventually stabilized and became one of the highest-impact operational recoveries I’ve worked on.
 
 ---
 
 ## 4. An Architectural Decision — Balancing Trade-offs
 
-<!-- TODO: Tushar — Replace this with your actual experience -->
+At Interface.ai, while building a unified self-serve configuration and AI enablement platform, I had to make a key architectural decision around centralized governance versus team-level flexibility.
 
-When designing a multi-tenant search platform, I faced a critical architectural decision: should we use a single shared Elasticsearch index with tenant ID filtering, or create separate indices per tenant? The trade-offs were significant — shared indices are operationally simpler and more resource-efficient for small tenants, but separate indices provide stronger isolation guarantees and prevent "noisy neighbor" problems.
+The ideal approach from a platform perspective was to aggressively standardize configuration management, secrets handling, deployment patterns, and environment structures across all teams. However, different product teams had varying operational requirements, release cadences, and legacy dependencies, so enforcing rigid abstractions would have slowed engineering velocity significantly.
 
-After analyzing our tenant profile (a few large tenants with millions of documents alongside hundreds of small tenants with thousands), I proposed a hybrid approach: large tenants (>100K documents) get dedicated indices with custom shard configurations, while small tenants share a pooled index with tenant ID filtering. This decision was controversial because it added complexity to the query routing layer, but it proved critical when a large tenant's reindexing operation would have degraded all tenants' search performance under a shared index model. The hybrid approach reduced infrastructure costs by 35% compared to dedicated indices for all tenants while maintaining p99 search latency under 200ms for all tenant tiers.
+I proposed a layered architecture approach:
+
+strongly standardized security, RBAC, auditability, and versioning primitives
+while allowing controlled flexibility at service and workflow boundaries
+
+This approach balanced operational safety with developer autonomy. It reduced configuration drift and manual operational overhead while still allowing product teams to move independently without constant platform-team intervention.
 
 ---
 
