@@ -1,0 +1,148 @@
+services:
+  # ========================================
+  # FastAPI Application Server
+  # ========================================
+  api:
+    build:
+      context: .
+      target: app
+    container_name: docsearch-api
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - docsearch-net
+    restart: unless-stopped
+    volumes:
+      - ./app:/app/app
+      - ./scripts:/app/scripts
+      - ./data:/app/data
+    command: >
+      uvicorn app.main:app
+      --host 0.0.0.0
+      --port 8000
+      --reload
+      --log-level info
+
+  # ========================================
+  # Celery Worker for Async Indexing
+  # ========================================
+  worker:
+    build:
+      context: .
+      target: app
+    container_name: docsearch-worker
+    env_file:
+      - .env
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - docsearch-net
+    restart: unless-stopped
+    volumes:
+      - ./app:/app/app
+    command: >
+      celery -A app.workers.celery_app worker
+      --loglevel=info
+      --concurrency=4
+      --pool=prefork
+
+  # ========================================
+  # Elasticsearch 8 — Full-Text Search Engine
+  # ========================================
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.14.0
+    container_name: docsearch-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - cluster.name=docsearch-cluster
+      - bootstrap.memory_lock=true
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+    ports:
+      - "9200:9200"
+    volumes:
+      - es-data:/usr/share/elasticsearch/data
+    networks:
+      - docsearch-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  # ========================================
+  # PostgreSQL 15 — Document Metadata Store
+  # ========================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: docsearch-postgres
+    environment:
+      POSTGRES_DB: docsearch
+      POSTGRES_USER: docsearch_user
+      POSTGRES_PASSWORD: docsearch_pass_2024
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./scripts/init_db.sql:/docker-entrypoint-initdb.d/01_init.sql
+    networks:
+      - docsearch-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docsearch_user -d docsearch"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  # ========================================
+  # Redis 7 — Cache + Rate Limiting + Message Broker
+  # ========================================
+  redis:
+    image: redis:7-alpine
+    container_name: docsearch-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - docsearch-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    restart: unless-stopped
+
+volumes:
+  es-data:
+    driver: local
+  pg-data:
+    driver: local
+  redis-data:
+    driver: local
+
+networks:
+  docsearch-net:
+    driver: bridge
